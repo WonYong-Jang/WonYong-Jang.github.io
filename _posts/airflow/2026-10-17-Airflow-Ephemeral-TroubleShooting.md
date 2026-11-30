@@ -10,18 +10,30 @@ background: /img/posts/mac.png
 이번글에서는 [Ephemeral Airflow](https://wonyong-jang.github.io/airflow/2026/10/17/Airflow-Ephemeral-Environment.html) 환경 구성시 확인된 이슈들과 Solution을 자세히 살펴보자   
 
 - - -  
-## 1.  MySQL 초기화 중 Migration Job과 init container의 metadata lock 경합
-
+## 1. Airflow 초기화 중 MySQL Migration 지연 
 ### Symptoms
 
 새 Ephemeral Airflow 환경을 생성할 때 MySQL Migration Job의 실행이 지연되는 현상이 간헐적으로 발생했다.   
 
-> Airflow Helm chart 가 기본적으로 제공하는 Migration Job을 사용하고 있으며, airflow db migrate 를 실행한다.   
-> chart 에서 migrateDatabaseJob.enable 기본값 true 이다.   
+Airflow Helm chart 의 Migration Job은 다음 명령으로 메타데이터 DB를 초기화 한다.
 
-`같은 환경의 Airflow 컴포넌트에서는 wait-for-airflow-migrations 의 init container가 Init:Error 또는 Init:CrashLoopBackOff 상태가 됐다.`    
+```shell
+airflow db migrate
+```
 
-> wait-for-airflow-migrations 라는 init container는 airflow db check-migrations 을 실행해 DB Migration 완료를 기다린다.   
+> migrateDatabaseJob.enable=true이면 해당 Job이 생성된다.
+
+`각 Airflow 컴포넌트에서는 메인 컨테이너보다 먼저 실행되는 wait-for-airflow-migrations init container가 있다.`    
+
+이 컨테이너는 다음 명령으로 마이그레이션 완료를 기다린다.   
+
+```
+airflow db check-migrations --migration-wait-timeout=60
+```
+
+문제가 발생했을 때 Migrations Job은 계속 Running 상태였으며, API Server, Scheduler, Dag Processor, Worker 등은 초기화를 완료하지 못했다.  
+
+> wait-for-airflow-migrations 의 init container가 Init:Error 또는 Init:CrashLoopBackOff 상태가 됐다.
 > 컴포넌트 별 waitForMigrations.enabled=true 일때 Pod에 포함된다.   
 
 여러 번 재시도한 뒤 Pod가 기동 되기도 했지만, 전체 시작 시간이 길어졌다.
@@ -51,8 +63,8 @@ init container(wait-for-airflow-migrations)
 -> 조회 잠금을 유지한 채 Migration 완료를 기다림
 
 Migration Job
--> 테이블을 생성하려고 시도 
--> 확인용 연결의 잠금이 풀리기를 기다림  
+-> 같은 테이블 생성 시도
+-> init container 연결의 잠금 해제를 기다림
 ```
 
 ##### 1. check_migrations() 의 동작 
@@ -79,12 +91,16 @@ with _configured_alembic_environment() as env:
     raise TimeoutError(...)
 ```
 
+`configured_alembic_environment() 는 DB 연결을 열고, 반복 확인이 끝날 때까지 유지한다.`   
+`중요한 점은 반복 조회 사이에 트랜잭션을 종료하는 코드가 없다는 것이다.`
+
+> 마이그레이션이 완료되지 않았다면 commit이나 rollback 없이 1초 후 다시 조회한다.   
 ##### 2. MySQL 의 격리수준
 
 `Airflow 3.3.1은 MySQL 연결의 격리 수준을 READ COMMITTED로 지정하고 있다.`    
 `Airflow 코드 주석은 여러 Scheduler가 같은 트랜잭션에서 오래된 스냅샷을 읽는 문제를 피하기 위한 설정이라고 설명한다.`   
 
-> MySQL 의 기본값은 REPEATBLE READ 이지만 Airflow가 READ COMMITED 로 지정하고 있다.   
+> MySQL InnoDB 의 기본 격리 수준은 REPEATABLE READ이지만, Airflow는 MySQL 연결에 READ COMMITTED를 지정하고 있다.   
 
 REPEATABLE READ 와 READ COMMITTED 차이는 트랜잭션 안에서 같은 데이터를 여러 번 읽을 때 드러난다.
 
@@ -93,6 +109,8 @@ REPEATABLE READ 와 READ COMMITTED 차이는 트랜잭션 안에서 같은 데�
 `READ COMMITTED 는 조회할 때마다 새 스냅샷을 본다. 앞선 조회 후 다른 트랜잭션이 커밋한 변경이 다음 조회에 반영될 수 있다.`   
 
 > 예를 들어 첫 조회에서 행이 10개였고 다른 트랜잭션이 행을 하나 추가해 커밋했다면, 같은 트랜잭션의 다음 조회에서 REPEATABLE READ는 여전히 10개를, READ COMMITTED는 11개를 볼 수 있다.   
+
+`이번 문제의 핵심은 격리 수준 자체보다 반복 조회 사이에 트랜잭션이 종료되지 않아 MDL이 유지된 점이다.`   
 
 ##### 3. Metadata Lock   
 
@@ -106,6 +124,10 @@ Airflow의 check_migrations()는 Alembic 환경에서 DB의 migration revision�
 이때 configured_alembic_environment() 가 연 DB 연결은 확인 반복이 끝날 때까지 유지된다.   
 따라서 metadata lock을 유지하면서 migration job의 구조 변경을 지연시키고 있음을 확인했다.   
 
+`이 문제가 간헐적으로 발생하는 이유는 DB에 접근하는 순서가 매번 달라지기 때문이다.`   
+Migration Job이 필요한 작업을 먼저 완료하면 init container는 완료 상태를 확인하고 종료한다. 반대로 init container가 먼저 테이블 존재 여부를 확인하고 MDL을 유지하면 테이블 생성이 지연될 수 있다.   
+
+확인 프로세스가 타임아웃으로 종료되면 연결과 트랜잭션이 정리되며, 몇 차례 재시도 후 정상 기동된다.   
 ### Solution
 
 `근본적인 수정 방향은 check_migrations()의 반복 조회에서 트랜잭션이 오래 유지되지 않도록 하는 것이다.`   
