@@ -21,7 +21,7 @@ Airflow Helm chart 의 Migration Job은 다음 명령으로 메타데이터 DB�
 airflow db migrate
 ```
 
-> migrateDatabaseJob.enable=true이면 해당 Job이 생성된다.
+> migrateDatabaseJob.enabled=true이면 해당 Job이 생성된다.
 
 `각 Airflow 컴포넌트에서는 메인 컨테이너보다 먼저 실행되는 wait-for-airflow-migrations init container가 있다.`    
 
@@ -37,6 +37,17 @@ airflow db check-migrations --migration-wait-timeout=60
 > 컴포넌트 별 waitForMigrations.enabled=true 일때 Pod에 포함된다.   
 
 여러 번 재시도한 뒤 Pod가 기동 되기도 했지만, 전체 시작 시간이 길어졌다.
+
+`다음과 같이 Migration Job은 alembic_version 테이블을 생성하기 위해 배타적 MDL(EXCLUSIVE)을 요청했다.`   
+`하지만 다른 init container들이 같은 대상에 공유 MDL(SHARED_HIGH_PRIO)을 보유하고 있어, lock을 얻지 못한 채 Pending 상태로 대기하고 있었다.`
+
+| 연결 출처                        | 잠금 유형            | 상태      |
+| ---------------------------- | ---------------- | ------- |
+| Migration Job                | EXCLUSIVE        | PENDING |
+| API Server init container    | SHARED_HIGH_PRIO | GRANTED |
+| Scheduler init container     | SHARED_HIGH_PRIO | GRANTED |
+| Dag Processor init container | SHARED_HIGH_PRIO | GRANTED |
+| Worker init container        | SHARED_HIGH_PRIO | GRANTED |
 
 `MySQL에서 실행 중인 세션을 확인했을 때, Migration Job이 실행한 CREATE TABLE alembic_version이 Waiting for table metadata lock 상태로 대기하는 것을 확인했다.`   
 
@@ -54,17 +65,17 @@ Airflow가 새 버전에서 필요한 테이블이나 컬럼 변경을 순서대
 `각 Airflow 컴포넌트(API Server, Scheduler 등) 에는 메인 컨테이너보다 먼저 실행되는 init container(wait-for-airflow-migrations)가 있다.`      
 이 컨테이너는 DB Migration 완료 여부를 반복적으로 확인한다.  
 
-`문제는 init container 조회가 테이블의 잠금을 유지하면서, 정작 테이블을 만드는 작업을 막는 것이다.`   
+`문제는 init container 조회가 테이블의 lock을 유지하면서, 정작 테이블을 만드는 작업을 막는 것이다.`   
 
 ```
 init container(wait-for-airflow-migrations)
 -> airflow db check-migrations 실행
 -> DB의 migration 상태를 반복 확인
--> 조회 잠금을 유지한 채 Migration 완료를 기다림
+-> 조회 lock을 유지한 채 Migration 완료를 기다림
 
 Migration Job
 -> 같은 테이블 생성 시도
--> init container 연결의 잠금 해제를 기다림
+-> init container 연결의 lock 해제를 기다림
 ```
 
 ##### 1. check_migrations() 의 동작 
@@ -75,7 +86,7 @@ check_migrations()는 코드에 포함된 최신 Alembic revision과 DB의 현�
 
 > DB의 현재 revision은 alembic_version 테이블에 기록된다.
 
-```
+```python
 with _configured_alembic_environment() as env:
     context = env.get_context()
 
@@ -115,10 +126,10 @@ REPEATABLE READ 와 READ COMMITTED 차이는 트랜잭션 안에서 같은 데�
 ##### 3. Metadata Lock   
 
 `MySQL은 쿼리가 실행되는 동안 테이블 정의가 바뀌지 않도록 metadata lock(MDL) 을 사용한다.`      
-일반 SELECT도 조회 대상의 테이블 정의를 보호하는 잠금을 얻는다.  
-이 잠금은 행 데이터를 보호하는 행 잠금과 구별된다.  
+일반 SELECT도 조회 대상의 테이블 정의를 보호하는 lock을 얻는다.  
+이 lock은 행 데이터를 보호하는 행 lock과 구별된다.  
 
-`일반 SELECT와 INSERT, UPDATE 같은 데이터 변경은 대체로 함께 진행할 수 있다. 하지만 ALTER TABLE이나 DROP TABLE 처럼 테이블 구조를 변경하는 작업은 기존 MDL과 충돌할 수 있어 잠금이 해제될 때까지 기다린다.`   
+`일반 SELECT와 INSERT, UPDATE 같은 데이터 변경은 대체로 함께 진행할 수 있다. 하지만 ALTER TABLE이나 DROP TABLE 처럼 테이블 구조를 변경하는 작업은 기존 MDL과 충돌할 수 있어 lock이 해제될 때까지 기다린다.`   
 
 Airflow의 check_migrations()는 Alembic 환경에서 DB의 migration revision을 반복해서 확인한다.    
 이때 configured_alembic_environment() 가 연 DB 연결은 확인 반복이 끝날 때까지 유지된다.   
@@ -130,14 +141,40 @@ Migration Job이 필요한 작업을 먼저 완료하면 init container는 완�
 확인 프로세스가 타임아웃으로 종료되면 연결과 트랜잭션이 정리되며, 몇 차례 재시도 후 정상 기동된다.   
 ### Solution
 
-`근본적인 수정 방향은 check_migrations()의 반복 조회에서 트랜잭션이 오래 유지되지 않도록 하는 것이다.`   
+첫번째 솔루션을 airflow 코드를 직접 수정하는 방법이다. 
 
-또한, 환경 변수 변경이 안되는 이슈를 Airflow 기여하여 직접 반영하는 방안이 있을 것 같고,
-check_migrations()이 한 번 확인할 때마다 트랜잭션을 종료하도록 수정하는 방향도 검토하려고 한다. 
+`check_migrations()가 한 번 확인할 때마다 연결과 트랜잭션을 정리하도록 수정했다.`       
+기존에는 마이그레이션 완료 여부를 반복 확인하는 동안 트랜잭션과 lock을 유지했다.   
+`이를 한 번 확인할 때마다 트랜잭션을 끝내 lock을 해제하고, 다음 확인까지 기다리도록 수정했다.`   
 
-> airflow/utils/db.py
+Airflow 기본 테이블 확인과 FAB 권한 테이블 확인은 별도 세션을 사용한다.   
+기본 조회 연결만 정리하면 FAB 조회의 lock이 남을 수 있으므로, FAB 등 추가 테이블을 확인하는 세션도 한 번 확인할 때마다 정리 하도록 변경했다.   
 
-이 이슈가 MySQL에서만 발생하는지 커뮤니티에서 동일한 문제로 이슈화 되거나 진행중인 PR이 없는지
+```python
+from airflow.utils.session import create_session
+
+def check_migrations(timeout):
+	timeout = timeout or 1
+	external_db_manager = RunDBManager()
+	source_heads = None
+	db_heads = None
+	
+	for ticker in range(timeout):
+		# Airflow 기본 테이블의 마이그레이션 상태 확인
+		with _configured_alembic_environment() as env:
+			context = env.get_context()
+			source_heads = set(env.script.get_heads())
+			db_heads = set(context.get_current_heads())
+		# 조회용 트랜잭션을 끝내 lock을 해제한다. 
+			
+		if source_heads == db_heads:
+			# FAB 등 추가 테이블의 마이그레이션 상태 확인
+			with create_session() as session:
+				if external_db_manager.check_migration(session):
+					return
+		
+		
+```
 
 - - -
 Reference 
