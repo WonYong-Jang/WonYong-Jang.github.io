@@ -1,6 +1,6 @@
 ---
 layout: post
-title: "[Spark] On Kubernetes 로 전환 과정에서 TroubleShooting"
+title: "[Spark] On Kubernetes 로 전환 과정에서 TroubleShooting 1"
 subtitle: Airflow의 KubernetesPodOperator 를 이용한 Spark Submit / spark.kubernetes.submission.waitAppCompletion 사용시 Worker Pod 미 종료 이슈 / k8s 에서 --files 옵션 이슈 / ivy package 사용시 이슈
 comments: true
 categories: Spark
