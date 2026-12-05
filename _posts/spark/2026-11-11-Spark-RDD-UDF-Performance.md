@@ -8,6 +8,7 @@ date: 2026-11-11
 background: /img/posts/mac.png
 ---
 현재 업무에서 Hive 테이블을 데이터 소스로 사용하는 Spark 배치를 구성하면서 Thrift 데이터를 처리할 일이 생겼다. 이에 `Thrift의 기본 개념을 살펴보고, PySpark RDD의 mapPartitions, Pandas UDF, Python UDF, Java로 구현한 Hive GenericUDF를 이용한 처리 방식에 따른 실행 구조와 성능 특성`을 비교해 보려고 한다.   
+현재 업무에서 Hive 테이블을 데이터 소스로 사용하는 Spark 배치를 구성하면서 Thrift 데이터를 처리할 일이 생겼다. 이에 `Thrift의 기본 개념을 살펴보고, PySpark RDD의 mapPartitions, Pandas UDF, Python UDF, Java로 구현한 Hive GenericUDF를 이용한 처리 방식에 따른 실행 구조와 성능 특성`을 비교해 보려고 한다.   
 
 데이터 소스인 Hive 테이블에는 Base64로 인코딩된 컬럼이 있다. 이 값을 디코딩하면 Thrift로 직렬화된 바이너리 데이터를 얻을 수 있다.
 
