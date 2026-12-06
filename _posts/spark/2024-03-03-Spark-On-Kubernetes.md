@@ -1,16 +1,23 @@
 ---
 layout: post
 title: "[Spark] On Kubernetes"
-subtitle: EMR, CDP on-premise, K8s 환경에 따른 차이 / Spark on Yarn 과 Spark on K8s 비교 / ESS 와 RSS
+subtitle: EMR, CDP on-premise, K8s 환경에 따른 차이 / Spark on Yarn 에서Spark on K8s 전환하기
 comments: true
 categories: Spark
 date: 2024-03-03
 background: /img/posts/mac.png
 ---
+이번글에서는 Spark on Yarn 에서 Spark on Kubernetes로 Spark 실행 환경을 전환하기 위해 진행한 PoC 및 전환 과정에 대해 자세히 살펴볼 예정이다.   
+
+- - - 
+
+## 1. 기존 환경에서 겪은 문제
 
 현재 업무에서 Spark on YARN(Cloudera Data Platform) 환경에서 Spark Job을 제출하여 Spark 어플리케이션을 실행하고 있다.       
 
 이를 운영하면서 발생한 문제점은 아래와 같다.      
+
+### YARN의 데이터 지역성과 노드 부하 편중 
 
 `전통적 Hadoop/YARN 클러스터에서 저장(HDFS DataNode)과 컴퓨팅(YARN NodeManager)이 같은 노드에 함께 배치된다.`      
 `이는 data locality를 노린 의도적 설계라 성능 향상에 도움이 되지만, 반대로 스케줄러가 data locality를 최대화하려고 데이터가 몰려 있는 소수 노드로 작업을 집중시키면서 그 노드에 부하가 쏠리는 문제가 발생한다.`   
@@ -24,25 +31,31 @@ YARN은 네트워크로 데이터를 옮기는 비용을 아끼려고, 가능하
 `그럼 스케줄러는 계속해서 그 데이터가 존재하는 노드에서 작업을 처리하도록 지시를 하게 되면 해당 노드는 과부하(핫스팟)가 되며, 데이터를 적게 가진 나머지 노드는 놀게 된다.`   
 `게다가 스케줄러가 핫스팟 노드가 빌 때까지 작업을 붙잡아 두기 때문에, 전체 job 완료 시간까지 늦어지게 된다.`   
 
+### YARN Queue 기반 자원 할당의 비효율
 
-그리고, 기본적으로 클러스터의 자원이 고정되어 있어서 활용률이 저하된다.   
-`CDP on-premise 환경을 사용하고 있기 때문에 물리 노드가 고정되어 있어서 Auto Scaling이 불가능하다.`       
-
-> 노드 증설을 할 때도, 만약 스토리지는 넉넉한데 컴퓨팅 자원이 부족할 경우도 함께 증설되어야 하므로 자원 활용면에서 비효율적이다.    
-
-또한, YARN 의 dedicated Queue 를 이용하여 특정 조직/팀 단위로 자원을 할당받아서 사용하고 있다.  
-즉, maximum-capacity를 고정하는 운영 정책이기 때문에 자원 낭비는 구조적으로 발생할 수 밖에 없다.  
+YARN 의 dedicated Queue 를 이용하여 특정 조직/팀 단위로 자원을 할당받아서 사용하고 있다.  
+`즉, maximum-capacity를 고정하는 운영 정책이기 때문에 자원 낭비는 구조적으로 발생할 수 밖에 없다.`      
 
 > 비용을 maximum-capacity 를 기준으로 지불해야 하기 때문에 피크타임이 아닌 시간에는 남는 리소스가 많이 발생하게 된다.   
 
-그 이전 회사에서는 CDP on-premise가 아닌 EMR 클러스터에서 Spark를 운영한 경험이 있고, EMR 클러스터에서는 Auto Scaling을 지원하지만 아래 문제가 있었기 때문에 K8s로 전환을 고려 했었다.   
+`현재 업무에서 실제 평균 활용률을 계산해보니 CPU, Memory 모두 약 20% 정도 사용하고 있음을 확인했다.`   
+`리소스를 굉장히 많이 사용하는 일부 어플리케이션들이 실행되는 시간에 최대 리소스를 모두 사용하고 있었기 때문에 전체 YARN Dedicated Queue 리소스를 줄이지도 못하는 상황이였다.`   
 
-목적에 따라 여러 EMR 클러스터를 구성하거나 DR 을 대비하여 여러 EMR Cluster 를 구성해야 할 때가 있다.
-즉, Multi AZ로 구성하여 운영해야 하는데 EMR Cluster 비용이 기본적으로 비싸기 때문에 많은 비용이 발생한다.   
+`이처럼 평균 활용률은 낮지만 피크 사용량에 맞춰 자원을 유지해야 하는 점이 Spark on K8s 전환을 결정한 가장 큰 이유 중 하나였다.`   
+
+### EMR의 멀티 AZ 구성과 비용
+
+그 이전 회사에서는 CDP on-premise가 아닌 EMR 클러스터에서 Spark를 운영한 경험이 있고, EMR 클러스터에서는 Auto Scaling을 지원하지만 클러스터가 단일 AZ에 배치되는 제약이 있었다.
+
+목적에 따라 여러 EMR 클러스터를 구성하거나 DR 을 대비하여 여러 EMR Cluster 를 구성해야 할 때가 있다.   
+
+> Multi AZ로 구성하여 운영해야 하는데 EMR Cluster 비용이 기본적으로 비싸기 때문에 많은 비용이 발생한다.   
 
 `EMR Cluster는 하나의 AZ 에만 프로비저닝 할 수 있기 때문에, DR 을 대비하기 위해 다른 AZ에 동일한 EMR 클러스터를 구성하여 active-active cluster 를 구성하여 해결 할 수는 있지만 비용이 2배로 발생하게 된다.`    
 
 > 하나의 AZ 에 문제가 발생하였을 때 다른 AZ 를 통해 job 을 실행하여 가용성을 확보할 수 있다.      
+
+### 플랫폼 버전 종속성 
 
 `그리고 또 하나의 문제점은 Spark 버전과 사용 라이브러리의 버전 유연성이 떨어진다.`   
 
@@ -53,11 +66,14 @@ EMR Cluster 자체가 특정 버전에 묶여 있기 때문에 클러스터 자�
 
 CDP on-premise 또한 버전이 고정되어 의존성 문제가 발생할 수 있다.   
 
+### 모니터링 가시성의 한계
+
 마지막으로 모니터링 관점에서 한계가 존재한다.   
 
 CDP on-premise 와 EMR은 플랫폼이 모니터링을 기본적으로 제공하지만 커스터마이징이 제한적이고, Spark 레벨의 메트릭을 모니터링하는데 어려움이 존재한다.   
 
 > 예를 들면 Spark Executor별 메모리 사용 패턴이나 Task 별 처리 시간 등   
+> Spark 어플리케이션 별 할당된 리소스와 실제 사용한 리소스를 비교하는 등   
 
 위의 문제점을 기반으로 하여 Spark on K8s 로 전환했을 때 이를 해결할 수 있는지 
 확인해보려고 한다.   
@@ -132,8 +148,7 @@ Spark 메모리 오버헤드는 전체 컨테이너 메모리에 포함되어 OO
 Spark on K8s 에서는 Apache YuniKorn 을 사용할 예정이며, YuniKorn 스케줄러의 계층형 Queue와 
 우선순위 정책을 활용하여 자원 격리와 효율적인 공유를 동시에 달성하는지 확인한다.   
 
-YuniKorn Queue의 guaranteed/max 설정과 preemption 정책으로 YARN Dedicated Queue 대비 
-전체 자원 활용률이 향상되는지 확인한다.   
+YuniKorn Queue의 guaranteed/max 설정과 preemption 정책으로 YARN Dedicated Queue 대비 전체 자원 활용률이 향상되는지 확인한다.   
 
 
 ### 1-6) Karpenter Auto Scaling 및 Dynamic Resource Allocation 확인     
