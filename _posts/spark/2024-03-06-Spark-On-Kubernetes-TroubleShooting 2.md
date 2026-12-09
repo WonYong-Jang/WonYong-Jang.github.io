@@ -1,7 +1,7 @@
 ---
 layout: post
 title: "[Spark] On Kubernetes 로 전환 과정에서 TroubleShooting 2"
-subtitle:
+subtitle: 로그 출력의 차이 / YARN ResourceManager에서 제공하는 사용량 대체하기
 comments: true
 categories: Spark
 date: 2024-03-06
@@ -91,7 +91,7 @@ K8s 의 경우 K8s client(Kubernetes API)를 통해 Driver 컨테이너의 로�
 즉, Yarn ResourceManager 에서 제공해주는 것처럼 합산된 값을 제공해주지 않기 때문에 직접 계산해야 한다.   
 ### 2-2) Solution   
 
-#### 2-2-1) Prometheus, Grafana로 Kubernetes 리소스 사용량 수집  
+#### 2-2-1) Prometheus, Grafana로 Kubernetes 리소스 사용량 집계   
 
 `Prometheus에서 각 Pod의 CPU, 메모리 요청량과 노드에 스케줄된 시간을 조회한다.`   
 Spark 어플리케이션의 Driver와 Executor Pod를 어플리케이션 ID 등의 라벨로 식별하면, 해당 라벨로 묶어 어플리케이션 단위 사용량을 집계할 수 있다.  
@@ -99,6 +99,22 @@ Spark 어플리케이션의 Driver와 Executor Pod를 어플리케이션 ID 등�
 YARN과 마찬가지로 스케줄러가 다루는 리소스 용량과 시간을 사용하므로, 기존 할당량 지표를 대체하기에 가장 가까운 방식이다.   
 
 > kube_pod_status_scheduled_time, kube_pod_completion_time 과 종료 상태를 확인해 시간을 계산한다.
+
+일부 차이가 발생할수 있는 부분은 아래와 같다.   
+
+
+`또한, 재시도한 실행을 합산하는 범위에서 달라질 수 있다.`    
+
+YARN의 application attempt는 한 번 제출한 어플리케이션에서 ApplicationMaster(AM)를 띄운 횟수이다.   
+
+> cluster 모드에서는 Spark Driver가 AM 안에서 실행된다.   
+
+첫 AM이 실패하고 YARN에서 재시도 여유가 있으면, ResourceManager가 같은 Application ID를 유지한 채 새 AM 컨테이너를 띄운다. 이때 attempt 번호가 올라간다.   
+
+반면, K8s에서 Driver Pod의 재시작 정책은 restartPolicy: Never 이다. Driver 컨테이너가 실패하면 해당 Pod에서 컨테이너를 다시 시작하지 않는다.   
+이 제출 방식에서는 YARN ResourceManager 처럼 같은 Application ID 아래 새 Driver를 띄우는 application attempt가 자동으로 생성되지 않는다.    
+
+`따라서, YARN은 같은 Application ID 안의 attempt 별 배정량을 합산하는 방식으로 제공하기 때문에 일부 차이가 발생할 수 있음을 인지해야 한다.`   
 
 #### 2-2-2) Spark History Server로 Spark 실행 정보 조회   
 
@@ -112,6 +128,8 @@ YARN과 마찬가지로 스케줄러가 다루는 리소스 용량과 시간을 
 
 - Prometheus의 `Pod 요청량 기준`: 2,400 vcore·s  (포함시간: 10분)
 - SHS 의 `등록 시간 기준`: 2,160 vcore·s  (포함시간: 9분)
+
+`즉, SHS에서 Spark에 등록된 Executor의 실행 구간과 Spark 설정을 기준으로 자원량을 추정하므로, Kubernetes Pod 요청량을 스케줄된 시간으로 누적한 값과 차이가 날 수 있다.`   
 
 > Pod 요청량 기준이 기존 Yarn ResourceManager가 제공하던 방식이며, 비용 산출 방식과 동일하다.   
 
