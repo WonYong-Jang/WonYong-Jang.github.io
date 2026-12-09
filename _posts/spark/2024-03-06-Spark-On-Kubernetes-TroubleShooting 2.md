@@ -79,24 +79,53 @@ K8s 의 경우 K8s client(Kubernetes API)를 통해 Driver 컨테이너의 로�
 ### 2-1) Root Cause
 
 기존 YARN 환경에서는 Spark 어플리케이션이 종료되면 ResoureManager에서 vcoreSeconds와 memorySeconds를 조회해 Hive 테이블에 저장하도록 했다.   
-`YARN ResourceManager의 vcoreSeconds와 memorySeconds는 어플리케이션에 속한 컨테이너별로 클러스터가 배정한 CPU, 메모리 용량에 배정 시간을 곱해 합산한 값이다.`   
+`YARN ResourceManager의 vcoreSeconds와 memorySeconds는 어플리케이션에 속한 각 컨테이너에 CPU와 메모리를 얼마나 오래 할당했는지를 합산한 값이며, 이를 Rest API를 통해 제공해준다.`   
+
+또한 YARN ResourceManager는 같은 Application ID 안의 여러 attempt에 할당된 리소스를 합산한다.   
 
 > 각 컨테이너에 CPU와 메모리가 얼마나 오래 배정됐는지를 나타내며, 이를 이용하여 비용을 계산할 수 있다. 
+> 예를 들어 어떤 컨테이너에 4 vcore를 10분 동안 할당했다면, 그 컨테이너는 실제 CPU 사용률과 관계 없이 4 x 600 = 2,400  vcore·s 로 집계된다.     
 
 `반면 Kubernetes의 기본 리소스 지표는 Pod와 컨테이너 단위로 제공된다. Spark 어플리케이션은 Driver Pod와 여러 Executor Pod로 실행되므로, 어플리케이션 전체 사용량을 확인하려면 해당 어플리케이션에 속한 Pod들의 지표를 찾아서 합산해야 한다.`    
 
+즉, Yarn ResourceManager 에서 제공해주는 것처럼 합산된 값을 제공해주지 않기 때문에 직접 계산해야 한다.   
 ### 2-2) Solution   
 
-#### 2-2-1) Prometheus로 Kubernetes 리소스 사용량 수집  
+#### 2-2-1) Prometheus, Grafana로 Kubernetes 리소스 사용량 수집  
 
+`Prometheus에서 각 Pod의 CPU, 메모리 요청량과 노드에 스케줄된 시간을 조회한다.`   
 Spark 어플리케이션의 Driver와 Executor Pod를 어플리케이션 ID 등의 라벨로 식별하면, 해당 라벨로 묶어 어플리케이션 단위 사용량을 집계할 수 있다.  
+`Pod 별로 요청량 x 스케줄된 시간을 계산해 합산한다.`    
+YARN과 마찬가지로 스케줄러가 다루는 리소스 용량과 시간을 사용하므로, 기존 할당량 지표를 대체하기에 가장 가까운 방식이다.   
+
+> kube_pod_status_scheduled_time, kube_pod_completion_time 과 종료 상태를 확인해 시간을 계산한다.
 
 #### 2-2-2) Spark History Server로 Spark 실행 정보 조회   
 
-Spark History Server 에서 제공하는 Rest API를 이용하여 계산하는 방법이 있다.   
-`Spark History Server로 계산할 때는 Spark에 기록된 코어, 메모리 설정과 Executor 등록, 제거, 시각을 사용한다.`   
+`Spark History Server의 /allexecutors API 에서 Executor의 코어 수와 등록, 제거 시각을 조회하고, /environment API에서 Spark 메모리 설정을 읽는다.`   
+`Executor 별로 (제거 시각 - 등록 시각)을 계산한 뒤 코어 수와 메모리를 곱하는 방식으로 계산해볼 수 있다.`   
 
-예를 들어 4 코어를 요청한 Executor Pod가 노드에 10분간 배치됐고 Spark 
+> 제거 시각이 빠져 있으면 어플리케이션 종료 시각을 사용한다.   
+
+예를 들어 4 vcore 요청한 Executor Pod가 10:00에 노드에 배치 되었다고 가정해보자.   
+이미지 다운로드와 초기화를 마치고 10:01에 Spark Driver에 등록되었으며, 10:10에 Pod 종료와 Executor 제거가 함께 기록 되었다면 계산 결과는 다음과 같다.   
+
+- Prometheus의 `Pod 요청량 기준`: 2,400 vcore·s  (포함시간: 10분)
+- SHS 의 `등록 시간 기준`: 2,160 vcore·s  (포함시간: 9분)
+
+> Pod 요청량 기준이 기존 Yarn ResourceManager가 제공하던 방식이며, 비용 산출 방식과 동일하다.   
+
+`또한, 코어수와 Pod 요청량이 다를 수 있다.`          
+
+spark.executor.cores=4 이고, spark.kubernetes.executor.request.cores=2 라면, SHS 계산에는 4 core가, Pod 요청량 계산에는 2 core가 들어간다. 
+`즉, SHS 계산은 공통 Spark 설정(/environment)을 사용하므로, 실제 Pod 요청량과 달라질 수 있다.`   
+
+`종료된 Executor의 보존 한도도 합계에 영향을 줄 수 있다.`   
+spark.ui.retainedDeadExecutors 기본값은 100이다.   
+Executor를 20개씩 추가하고 종료하는 일이 10번 반복되면, 동시에 실행된 Executor가 20개여도 종료 이력은 200개가 된다.  
+보존 한도를 넘어 정리된 Executor는 /allexecutors에서 빠지므로, API 응답만 합산하면 값이 작아진다.
+
+
 
 
 - - - 
