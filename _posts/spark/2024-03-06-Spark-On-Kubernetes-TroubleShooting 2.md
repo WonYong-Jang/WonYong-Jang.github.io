@@ -78,7 +78,7 @@ K8s 의 경우 K8s client(Kubernetes API)를 통해 Driver 컨테이너의 로�
 
 ### 2-1) Root Cause
 
-기존 YARN 환경에서는 Spark 어플리케이션이 종료되면 ResoureManager에서 vcoreSeconds와 memorySeconds를 조회해 Hive 테이블에 저장하도록 했다.   
+기존 YARN 환경에서는 Spark 어플리케이션이 종료되면 ResoureManager에서 vcoreSeconds와 memorySeconds를 조회하여 사용량을 확인하는 로직이 존재했다.   
 `YARN ResourceManager의 vcoreSeconds와 memorySeconds는 어플리케이션에 속한 각 컨테이너에 CPU와 메모리를 얼마나 오래 할당했는지를 합산한 값이며, 이를 Rest API를 통해 제공해준다.`   
 
 또한 YARN ResourceManager는 같은 Application ID 안의 여러 attempt에 할당된 리소스를 합산한다.   
@@ -88,28 +88,48 @@ K8s 의 경우 K8s client(Kubernetes API)를 통해 Driver 컨테이너의 로�
 
 `반면 Kubernetes의 기본 리소스 지표는 Pod와 컨테이너 단위로 제공된다. Spark 어플리케이션은 Driver Pod와 여러 Executor Pod로 실행되므로, 어플리케이션 전체 사용량을 확인하려면 해당 어플리케이션에 속한 Pod들의 지표를 찾아서 합산해야 한다.`    
 
-즉, Yarn ResourceManager 에서 제공해주는 것처럼 합산된 값을 제공해주지 않기 때문에 직접 계산해야 한다.   
+`즉, Yarn ResourceManager 에서 제공해주는 것처럼 합산된 값을 제공해주지 않기 때문에 직접 계산해야 한다.`      
+
 ### 2-2) Solution   
 
 #### 2-2-1) Prometheus, Grafana로 Kubernetes 리소스 사용량 집계   
 
-`Prometheus에서 각 Pod의 CPU, 메모리 요청량과 노드에 스케줄된 시간을 조회한다.`   
+`Prometheus에서 각 Pod의 CPU, 메모리 요청량과 노드에 스케줄된 시간을 조회 가능하다.`      
 Spark 어플리케이션의 Driver와 Executor Pod를 어플리케이션 ID 등의 라벨로 식별하면, 해당 라벨로 묶어 어플리케이션 단위 사용량을 집계할 수 있다.  
 `Pod 별로 요청량 x 스케줄된 시간을 계산해 합산한다.`    
+
 YARN과 마찬가지로 스케줄러가 다루는 리소스 용량과 시간을 사용하므로, 기존 할당량 지표를 대체하기에 가장 가까운 방식이다.   
 
 > kube_pod_status_scheduled_time, kube_pod_completion_time 과 종료 상태를 확인해 시간을 계산한다.
 
 일부 차이가 발생할수 있는 부분은 아래와 같다.   
 
+Grafana/Prometheus에서는 Pod가 노드에 배치된 시각부터 종료 시각까지를 배정 시간으로 계산한다.   
+`Driver 종료를 감지한 시각을 기준으로 Prometheus에 질의하는데, Executor의 종료 시각을 확인할 수 없는 케이스가 있을 수 있다.`   
+
+> Executor종료 지표 수집이 늦어진 경우이거나 Executor Pod가 빠르게 삭제되어 Prometheus가 수집 전에 Pod가 사라진 경우 등  
+
+이런 경우는 수집된 상태를 30초 간격으로 확인하여 마지막 종료 전 상태까지 합산하여 집계하도록 했다.   
+
+> 예를 들어 4 코어 Executor가 실제로 70초 동안 배정됐지만 30초 간격으로 확인했을 때 두 지점에만 실행 중으로 보였다면, 배정 시간을 약 60초로 추정해 240 vcore·s 로 집계한다.     
+> 실제 종료 시각으로 계산한 값은 280 vcore·s 이므로, 일부 차이가 발생할 수 있다.   
+
+> 또한, 너무 빠르게 잡이 종료되어서 Prometheus가 수집하지 못한 케이스는 30초로 실행시간을 추정하여 계산한다.   
+
+종료 시각이 빠진 Executor에 일괄적으로 Driver의 종료 시각을 적용하면 계산은 간단해지지만, 동적 할당을 사용하기 때문에 조금 더 오차가 발생할 가능성이 있어서 이렇게 진행했다.   
+
+> 특정 Executor는 한참전에 작업이 끝나서 제거되었는데, Prometheus에서 수집이 늦어져서 이를 인지하지 못하고 Driver 종료시간으로 계산하는 경우    
 
 `또한, 재시도한 실행을 합산하는 범위에서 달라질 수 있다.`    
 
 YARN의 application attempt는 한 번 제출한 어플리케이션에서 ApplicationMaster(AM)를 띄운 횟수이다.   
 
-> cluster 모드에서는 Spark Driver가 AM 안에서 실행된다.   
+> Cluster 모드에서는 Spark Driver가 AM 컨테이너 안에서 실행된다.
+> AM 은 YARN이 배정한 컨테이너 안에서 실행되며, ResourceManager에 Executor를 위한 컨테이너를 요청하고, 컨테이너의 할당과 종료 상태를 추적한다.   
 
-첫 AM이 실패하고 YARN에서 재시도 여유가 있으면, ResourceManager가 같은 Application ID를 유지한 채 새 AM 컨테이너를 띄운다. 이때 attempt 번호가 올라간다.   
+첫 AM이 실패하고 YARN에서 재시도 여유가 있으면, ResourceManager가 같은 Application ID를 유지한 채 새 AM 컨테이너를 띄운다. 
+
+> 이때 attempt 번호가 올라간다.   
 
 반면, K8s에서 Driver Pod의 재시작 정책은 restartPolicy: Never 이다. Driver 컨테이너가 실패하면 해당 Pod에서 컨테이너를 다시 시작하지 않는다.   
 이 제출 방식에서는 YARN ResourceManager 처럼 같은 Application ID 아래 새 Driver를 띄우는 application attempt가 자동으로 생성되지 않는다.    
@@ -143,8 +163,26 @@ spark.ui.retainedDeadExecutors 기본값은 100이다.
 Executor를 20개씩 추가하고 종료하는 일이 10번 반복되면, 동시에 실행된 Executor가 20개여도 종료 이력은 200개가 된다.  
 보존 한도를 넘어 정리된 Executor는 /allexecutors에서 빠지므로, API 응답만 합산하면 값이 작아진다.
 
+`위 두 솔루션 모두 기존 YARN ResourceManager 에서 제공하던 방식과 완벽하게 동일하지 않지만, Prometheus/Grafana에서 집계하는 값이 기존에 확인하던 값과 더 유사하여 해당 방식으로 진행하였다.`   
+
+> 또한, Spark 어플리케이션 종료된 후 사용량을 확인하기 위해 SHS를 호출하게 되면 EventLog가 준비가 늦어지는 케이스가 종종 있어서 지속적으로 재처리를 해야 되는 문제도 있었다.   
 
 
+## 3. 인증(Keytab, 엑세스 토큰) 관리 차이   
+
+### 3-1) Root Cause
+
+`Keytab은 Kerberos 계정의 비밀 키를 담은 파일이다.`   
+`Spark 같은 서비스는 이 파일을 사용해 비밀번호를 입력하는 과정 없이 Kerberos에 로그인할 수 있다.`    
+
+> Spark가 Kerberos 인증이 설정된 Hive Metastore와 HDFS 에 각각 연결할때  
+
+principal이 로그인할 계정 이름이라면, keytab은 그 계정임을 증명하는데 쓰인다.   
+
+> kinit -kt 로 로그인하면 Kerberos 서버인 KDC가 티켓을 발급하고, 그 티켓을 사용해 Kerberos로 보호된 서비스에 접근한다.   
+
+
+### 3-2) Solution
 
 - - - 
 
