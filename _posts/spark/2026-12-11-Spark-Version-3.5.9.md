@@ -1,20 +1,29 @@
 ---
 layout: post
-title: "[Spark] 3.4.1 와 3.5.9 버전 업그레이드"
-subtitle:
+title: "[Spark] 3.4.1 에서 3.5.9로 업그레이드하며 살펴본 주요 변경사항"
+subtitle: 셔플, 캐시, 윈도우 함수와 조인 실행 개선 / Iceberg 호환성 정리
 comments: true
 categories: Spark
 date: 2026-12-05
 background: /img/posts/mac.png
 ---
 
-이번글에서는 기존 Spark 3.4.1 에서 3.5.9 로 업그레이드 하기 전 주요 변경사항들을 자세히 살펴보려고 한다.   
+이번 글에서는 Spark 3.4.1. 에서 3.5.9로 업그레이드할 때 알아둘 만한 Spark 3.5 계열의 주요 변경사항을 살펴본다.
+
 - - - 
 
-## SPARK-42689
+## Spark 3.5와 Iceberg 호환성 
+
+Iceberg는 Spark 마이너 버전별 런타임을 제공하므로, Spark 버전에 맞는 아티팩트를 사용해야 한다.  
+`Apache Iceberg의 호환성 표에서 Spark 3.5 지원은 Iceberg 1.4.0 부터 시작하며, 현재 표에 기재된 최신 지원 버전은 1.12.0이다.`   
+
+따라서 Spark 3.5.9로 업그레이드 할 때 Spark 3.5용 런타임을 선택해야 한다.
+
+
+## Reliable shuffle storage
 
 `Spark 3.5 부터 Celeborn 같은 원격 셔플 서비스(RSS)는 셔플 데이터가 Executor 노드와 별도로 보관된다는 사실을 Spark에 알릴 수 있다.`     
-`덕분에 Executor 노드가 사라져도 셔플 데이터가 남아 있다면, 이미 완료한 태스크를 다시 실행하는 비용을 줄일 수 있다.`    
+`덕분에 Executor 노드가 사라져도 셔플 데이터가 남아 있다면, 이미 완료한 태스크를 다시 실행하는 비용을 줄일 수 있다.` ([SPARK-42689](https://issues.apache.org/jira/browse/SPARK-42689))
 
 > 현재 업무에서 Spark on K8s RSS를 Apache Celeborn로 이용하고 있다.   
 
@@ -27,10 +36,10 @@ GROUP BY 작업을 예시로 보자.
 
 
 
-## SPARK-42101
+## 캐시와 AQE
 
 `Spark 3.5 부터 AQE가 캐시를 별도 실행 단계로 다루고, 캐시가 준비된 뒤 얻은 실제 통계를 후속 실행 계획에 반영할 수 있게 한 변경이다.`   
-`이 단계의 이름이 TableCacheQueryStage이다.`   
+`이 단계의 이름이 TableCacheQueryStage이다.`   ([SPARK-42101](https://issues.apache.org/jira/browse/SPARK-42101))
 
 예를 들어 필터링한 사용자 목록에 cache()를 호출한 뒤, 큰 이벤트 테이블과 조인한다고 가정해보자.   
 cache()를 호출한 직후에는 아직 캐시가 비어 있을 수 있다.   
@@ -43,31 +52,191 @@ cache()를 호출한 직후에는 아직 캐시가 비어 있을 수 있다.
 `실제 성능상 이득은 이렇게 캐시에서 얻은 정보로 후속 실행 계획이 더 효율적으로 바뀔 때 생긴다.`
 
 
-## 외부 조인의 Shuffled Hash Join 개선 
-
-작은 테이블 LEFT JOIN 큰 테이블에서 Shuffled Hash Join이 선택되면, 3.5 부터는 작은 왼쪽 입력으
-로 해시 테이블을 만들 수 있다. 
-해당 계획이 선택되는 경우 파티션별 해시 테이블의 메모리 부담을 줄일 수 있다.   
-
-
 ## 윈도우 함수의 그룹별 Top N 최적화 
 
-`ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY ts DESC)로 순위를 매긴 뒤 rn <= 3 만 가져오는 쿼리가 대표적인 예시이다.`
+```sql
+WITH ranked AS (
+  SELECT
+    user_id,
+    event_id,
+    ts,
+    ROW_NUMBER() OVER (
+      PARTITION BY user_id
+      ORDER BY ts DESC
+    ) AS rn
+  FROM events
+)
+SELECT *
+FROM ranked
+WHERE rn <= 
+```
 
-Spark 3.5 는 각 입력 파티션에서 먼저 후보를 추린 뒤 셔플할 수 있어, 네트워크로 옮기는 행 수와 후속 정렬 비용이 줄어들 수 있다.   
+위 쿼리가 대표적인 예시이다. ([SPARK-37099](https://issues.apache.org/jira/browse/SPARK-37099))     
+
+기존에는 모든 행을 user_id 기준으로 셔플한 뒤, 사용자별로 정렬하고 순위를 계산한 다음 상위 3개를 남겨야 했다.   
+
+```
+모든 행 -> user_id 기준 셔플 -> 사용자별 순위 계산 -> 상위 3개 선택 
+```
+
+`Spark 3.5에서는 일부 순위 함수와 상위 N개 필터 패턴에 대해, 셔플 전에 각 입력 파티션에서 사용자별 후보를 먼저 줄일 수 있다.`   
+
+사용자 A의 이벤트가 Spark의 입력 파티션 두 곳에 나뉘어 있다고 가정해보자.   
+
+> 숫자는 이벤트 시간이고, 큰 숫자가 더 최근이다.  
+
+```
+입력 파티션 1: A의 시간 [10, 8, 6, 4, 2]
+입력 파티션 2: A의 시간 [12, 9, 7, 5, 3]
+```
+
+최적화 전에는 10개 행을 모두 user_id 별로 모으기 위해 셔플 한 뒤, 전체 순위를 계산한다.   
+
+```
+셔플할 행: 10개
+전체 순위: 12, 10, 9, 8, 7, 6, 5, 4, 3, 2
+결과: 12, 10, 9
+```
+
+`Spark 3.5 최적화 후에는 셔플하기 전에 각 입력 파티션에서 사용자 A의 상위 3개만 남긴다.`   
+
+```
+입력 파티션 1에서 남김: [10, 8, 6]
+입력 파티션 2에서 남김: [12, 9, 7]
+```
+
+각 파티션에서 빠진 행은 그 파티션 안에 이미 자신보다 높은 시간이 3개 있으므로, 전체를 합쳐도 상위 3개 안에 들 수 없다. 그래서 후보만 셔플해도 최종 결과를 구할 수 있다. 
+
+```
+셔플할 행: 6개
+최종 결과: 12, 10, 9
+```
+
+`핵심은 원본 행을 덜 읽는게 아니라, 셔플 전에 버릴 수 있는 행을 먼저 걸러 셔플 데이터량을 줄이는 것이다.`   
+
+> 즉, 셔플 단계는 그대로 진행되지만, 그 단계로 보내는 행의 수를 줄인다.   
+
+`따라서, 사용자별 데이터가 많고 가져올 순위 수가 작을수록 효과를 기대할 수 있다.`
+
+> ROW_NUMBER, RANK, DENSE_RANK 모두를 대상으로 하며 순위 결과를 <= N 같은 조건으로 제한해야 효과적이다.   
 
 ## 파일 스캔 태스크 수 조정
 
-`Spark 3.5에서 spark.sql.files.maxPartitionNum이 추가되었다.`      
-작은 Parquet, ORC, JSOn 파일이 많아 스캔 파티션이 과도하게 만들어지면 Spark가 파티션을 다시 묶어 목표 수에 가깝게 조정할 수 있다.   
-파일을 읽는 태스크 수와 스케줄링 부담을 줄이는데 쓰인다.  
+`Spark 3.5 에서는 파일을 읽을 때 만들어지는 스캔 파티션 수를 조정하는 spark.sql.files.maxPartitionNum 설정이 추가되었다.`   
+
+Parquet, ORC, JSON 처럼 파일 기반 데이터 소스를 읽을 때 사용할 수 있다. ([SPARK-44021](https://issues.apache.org/jira/browse/SPARK-44021))   
+
+초기 스캔 파티션 수가 maxPartitionNum 보다 많으면 Spark가 파티션을 다시 조정해 설정값에 가까운 수로 맞춘다.   
+
+> 설정값은 권장 상한이므로 정확히 그수가 만들어진다고 보장되지 않는다.
+
+이 설정이 왜 추가됐는지 이해하기 위해 기존 spark.sql.files.maxPartitionBytes와 비교해보자.   
+
+maxPartitionBytes는 스캔 파티션 하나에 담을 데이터 크기의 기준이다.`이 값을 크게 하면 파티션 수를 줄일 수 있지만, 원하는 파티션 수를 직접 지정 하지는 못한다.`   
+
+예를 들어 큰 테이블 A에 10GiB, 작은 테이블 B에 1GiB의 데이터가 있다고 하자.   
+
+> 비교를 쉽게 하기 위해 파일 열기 비용이나 최소 파티션 수 같은 다른 요소는 제외한다.   
+
+| 설정                                               | 큰 테이블 A   | 작은 테이블 B |
+| ------------------------------------------------ | --------- | -------- |
+| `maxPartitionBytes=128MiB`                       | 약 80개     | 약 8개     |
+| `maxPartitionBytes=1GiB`                         | 약 10개     | 약 1개     |
+| `maxPartitionBytes=128MiB`, `maxPartitionNum=20` | 약 20개로 조정 | 약 8개 유지  |
+`maxPartitionBytes를 128MiB에서 1GiB로 올리면 두 스캔 모두 새로운 크기 기준으로 파티션을 계산한다.`  
+`반면 maxPartitionNum=20을 설정하면 기존 크기 기준으로 먼저 파티션을 만든 뒤, 목표 개수를 넘은 스캔만 다시 조정한다.`
+
+`여기서 중요한 차이는, maxPartitionBytes를 높이면 파일 스캔의 파티션 크기 기준이 바뀌어, 작은 입력의 파티션도 합쳐질 수 있다. 반면 maxPartitionNum은 초기 파티션 수가 목표를 넘는 스캔만 재조정하므로, 목표 이하인 작은 스캔의 파티션 구성을 유지하면서 파티션이 지나치게 많은 스캔을 줄일 수 있다.`   
+
+> 초기 파티션 수를 계산할 때는 spark.sql.files.openCostInBytes, spark.sql.files.minPartitionNum, spark.sql.files.maxPartitionBytes가 함께 영향을 준다.
+
+maxPartitionNum을 재조정할 때 Spark는 기존 maxPartitionBytes 기준을 무시하고 목표 파티션 수에 가까워지도록 다시 묶는다. 
 
 
 
 ## UDF 실행 비용 개선 
 
+`Spark 3.5에서는 SimpleUDF, GenericUDF 같은 Hive UDF가 포함된 쿼리의 처리 방식을 개선했다.`   ([SPARK-42051](https://issues.apache.org/jira/browse/SPARK-42051), [SPARK-42052](https://issues.apache.org/jira/browse/SPARK-42052))
+`Spark가 쿼리 실행에 필요한 코드를 만들어 처리(Codegen) 할 수 있어, 쿼리의 부가 처리 비용이 줄어들 수 있다.`   
+
+> Codegen은 Spark SQL에 원래 있던 기능이다. Spark 3.5에서는 기존 Codegen 기능이 Hive SimpleUDF와 GenericUDF를 사용하는 쿼리도 처리할 수 있도록 지원 범위를 넓혔다.
+
+예를 들어 다음과 같은 쿼리가 있다고 해보자.  
+
+```sql
+SELECT hive_substr(name, 1, 3)
+FROM users
+```
+
+각 행에서 Spark는 name을 읽고, Hive 함수에 인자로 전달하고, 함수의 결과를 가져와야 한다.
+
+> 여기서 함수가 실제로 계산하는 일은 달라지지 않는다. 
+
+차이는 Spark 가 그 주변 처리를 하는 방법이다. 
+
+여기서 name이 단순한 컬럼이면 평가할 일은 행에서 컬럼값 읽기 뿐이다. 하지만 Spark는 UDF 표현식의 일반 eval 경로를 거쳐 입력 표현식을 평가하고 Hive 함수에 넘긴다.   
+입력이 단순한 컬럼이 아니라 lower(name) 같은 식이면 그 식도 평가해야 한다.  
+
+> eval은 Spark SQL 내부에서 표현식 하나의 값을 계산하는 메서드이다.
+
+```
+입력 행
+  │
+  ▼
+Hive UDF 표현식의 eval(row) 호출
+  │
+  ├── name 표현식의 eval(row) 호출
+  ├── 인수들을 Hive 평가기에 전달
+  └── Hive 함수 실행
+          │
+          ▼
+        결과 반환
+```
+
+Spark 3.5에서는 Spark 가 입력 표현식을 계산하는 코드를 생성해 실행할 수 있다.   
+예를 들어 입력이 lower(name)이라면 그 표현식의 처리를 생성된 코드에 포함하고, 결과를 Hive 함수에 전달한다.
+
+```
+입력 행
+  │
+  ▼
+Spark가 만든 실행 코드
+  │
+  ├── name 표현식의 값 계산
+  ├── 인수들을 Hive 평가기에 전달
+  └── Hive 함수 실행
+          │
+          ▼
+        결과 반환
+```
+
+`둘다 Hive 함수는 행마다 호출된다. Spark가 Hive 함수의 내부 구현을 다시 쓰거나, 함수 호출을 없애는 변경은 아니다.`   
+`줄어들 수 있는 것은 UDF 표현식을 일반 경로로 평가하는데 드는 Spark 쪽 부가 비용을 줄일 수 있다.`   
 
 
+## 외부 조인의 Shuffled Hash Join 개선 
+
+Shuffled hash Join은 양쪽 데이터를 조인 키 기준으로 셔플한 뒤, 한쪽 데이터를 파티션별 해시 테이블로 만들고 다른 쪽 데이터를 읽으며 일치하는 행을 찾는 조인 방식이다.   
+
+`해시 테이블을 만드는 쪽을 build side라고 한다. 보통 build side가 작을 수록 각 태스크가 만들어야 하는 해시 테이블도 작아져 메모리 부담을 낮출 수 있다.` ([SPARK-36612](https://issues.apache.org/jira/browse/SPARK-36612))   
+
+예를 들어 작은 사용자 테이블을 왼쪽에 두고, 큰 이벤트 테이블을 오른쪽에 두는 LEFT OUTER JOIN을 생각해보자.   
+
+```sql
+SELECT *
+  FROM users u
+  LEFT JOIN events e
+    ON u.user_id = e.user_id
+```
+
+LEFT OUTER JOIN은 조인되는 이벤트가 없는 사용자도 결과에 포함해야 한다.   
+`Spark 3.4 에서는 Shuffled Hash Join이 왼쪽 입력을 build side로 사용하는 이 조인 형태를 지원하지 않았다.`    
+
+`Spark 3.5에서는 이 조인도 왼쪽 입력을 build side로 사용할 수 있게 됐다. 두 입력을 여전히 조인 키 기준으로 셔플하지만, 파티션별 해시 테이블은 작은 users 쪽 데이터로 만들 수 있다.`   
+
+`따라서 작은 왼쪽 입력으로 해시 테이블을 만들 수 있는 계획이 선택되면, 큰 오른쪽 입력으로 해시 테이블을 만들 때보다 파티션별 메모리 부담을 줄어들 수 있다.`
+
+Spark 3.5에서는 LEFT OUTER JOIN의 왼쪽 build side 뿐 아니라 RIGHT OUTER JOIN의 오른쪽 build side도 지원한다.   
 
 
 - - -
