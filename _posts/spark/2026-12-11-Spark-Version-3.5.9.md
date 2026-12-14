@@ -1,7 +1,7 @@
 ---
 layout: post
 title: "[Spark] 3.4.1 에서 3.5.9로 업그레이드하며 살펴본 주요 변경사항"
-subtitle: 셔플, 캐시, 윈도우 함수와 조인 실행 개선 / Iceberg 호환성 정리
+subtitle: 셔플, 캐시, 윈도우 함수와 조인 실행 개선 / Iceberg 호환성 확인 및 주요 변경사항 정리(1.3.1 -> 1.12.0)
 comments: true
 categories: Spark
 date: 2026-12-05
@@ -18,6 +18,26 @@ Iceberg는 Spark 마이너 버전별 런타임을 제공하므로, Spark 버전�
 `Apache Iceberg의 호환성 표에서 Spark 3.5 지원은 Iceberg 1.4.0 부터 시작하며, 현재 표에 기재된 최신 지원 버전은 1.12.0이다.`   
 
 따라서 Spark 3.5.9로 업그레이드 할 때 Spark 3.5용 런타임을 선택해야 한다.
+
+기존에 iceberg 1.3.1을 사용하고 있었기 때문에 이를 1.10.1 로 업그레이드 할 예정이며 주요 변경사항은 아래와 같다.   
+
+##### 새 테이블의 기본 포맷이 v2로 변경  
+
+`Iceberg 1.4.0 부터 새로 만드는 테이블의 format-version 기본값이 v1에서 v2로 변경되었다.`
+
+v2는 Parquet 같은 기존 데이터 파일을 직접 고치지 않고도 
+
+##### 새 테이블의 Parquet 기본 압축이 Zstandard로 변경 
+
+##### Spark 3.5의 MERGE 및 읽기, 쓰기 개선   
+
+##### Java 8 지원 제거 
+
+Iceberg 1.7.0 부터 Java 8 지원이 제거되었다. 배포 환경의 JVM이 Java 11 이상인지 확인해야 한다.   
+
+##### Hive Runtime 제거 및 Iceberg V3 관련 기능 추가 
+
+
 
 
 ## Reliable shuffle storage
@@ -143,6 +163,8 @@ maxPartitionBytes는 스캔 파티션 하나에 담을 데이터 크기의 기�
 | `maxPartitionBytes=128MiB`                       | 약 80개     | 약 8개     |
 | `maxPartitionBytes=1GiB`                         | 약 10개     | 약 1개     |
 | `maxPartitionBytes=128MiB`, `maxPartitionNum=20` | 약 20개로 조정 | 약 8개 유지  |
+
+
 `maxPartitionBytes를 128MiB에서 1GiB로 올리면 두 스캔 모두 새로운 크기 기준으로 파티션을 계산한다.`  
 `반면 maxPartitionNum=20을 설정하면 기존 크기 기준으로 먼저 파티션을 만든 뒤, 목표 개수를 넘은 스캔만 다시 조정한다.`
 
