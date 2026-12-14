@@ -1,7 +1,7 @@
 ---
 layout: post
 title: "[Spark] 3.4.1 에서 3.5.9로 업그레이드하며 살펴본 주요 변경사항"
-subtitle: 셔플, 캐시, 윈도우 함수와 조인 실행 개선 / Iceberg 호환성 확인 및 주요 변경사항 정리(1.3.1 -> 1.12.0)
+subtitle: 셔플, 캐시, 윈도우 함수와 조인 실행 개선 / Iceberg 호환성 확인 및 주요 변경사항 정리(1.3.1 -> 1.10.1)
 comments: true
 categories: Spark
 date: 2026-12-05
@@ -23,21 +23,37 @@ Iceberg는 Spark 마이너 버전별 런타임을 제공하므로, Spark 버전�
 
 ##### 새 테이블의 기본 포맷이 v2로 변경  
 
-`Iceberg 1.4.0 부터 새로 만드는 테이블의 format-version 기본값이 v1에서 v2로 변경되었다.`
+`Iceberg 1.4.0 부터 새 테이블을 만들 때 format-version을 지정하지 않으면 기본값이 v2가 적용된다.`   
 
-v2는 Parquet 같은 기존 데이터 파일을 직접 고치지 않고도 
+Iceberg v2는 행 단위 삭제를 지원하며, 삭제된 행 정보를 별도의 delete file에 기록할 수 있다. 이 방식을 사용하면 일부 업데이트, 삭제 작업에서 기존 데이터 파일을 다시 쓰지 않고 변경을 기록할 수 있다. 
+
+`v1 테이블도 DELETE 같은 행 단위 변경을 수행할 수 있지만, copy-on-write 방식에서는 변경된 데이터 파일을 다시 써야 한다.`   
+
+> v1 에서는 merge-on-red를 지원하지 않는다.
+
+`v2는 delete file로 삭제 행을 기록하는 방식을 추가해, 지원되는 작업에서 데이터 파일을 다시 쓰지 않는 merge-on-read를 사용할 수 있다.`
 
 ##### 새 테이블의 Parquet 기본 압축이 Zstandard로 변경 
 
-##### Spark 3.5의 MERGE 및 읽기, 쓰기 개선   
+`Iceberg 1.4.0 부터 새 테이블은 Parquet 파일을 쓸 때 Gzip에서 zstd 압축을 기본으로 사용하도록 변경되었다.`   
+Zstd는 Snappy보다 압축률이 높으면서 압축 해제 속도는 비슷한 수준을 제공해, 저장 공간과 스토리지 I/O를 줄이기 위한 선택이다.   
+
+> 이 설정은 write.parquet.compression-codec 이며, 테이블 포맷 버전과 별개다  
+
+다른 코덱을 사용하려면 테이블 생성 시 압축 코덱을 지정할 수 있다.
+
+##### Spark 3.5 의 MERGE와 읽기, 쓰기 개선
+
+`Iceberg 1.4.0은 Spark 3.5 지원을 추가하면서 MERGE와 읽기, 쓰기 경로도 개선했다.`    
+`MERGE에서는 소스에 없는 대상 행을 처리하는 WHEN NOT MATCHED BY SOURCE 절을 사용할 수 있게 되었다.`   
+
+merge-on-read 방식으로 변경 내용을 읽을 때는 필요한 컬럼만 읽는 column pruning과 여러 행을 묶어 읽는 vectorized read를 지원한다. 이는 Spark optimizer의 일반적인 기능이 새로 생겼다는 뜻이 아니라, Iceberg의 merge-on-read 읽기 경로에서도 이 기능들을 사용할 수 있게 된 것이다.   
+
+쓰기 작업에서는 최종 파일 크기를 조정하는 기준을 키워(advisory partition size), 작업 병렬성을 유지하면서 지나치게 작은 파일이 만들어지는 것을 줄일 수 있다.   
 
 ##### Java 8 지원 제거 
 
-Iceberg 1.7.0 부터 Java 8 지원이 제거되었다. 배포 환경의 JVM이 Java 11 이상인지 확인해야 한다.   
-
-##### Hive Runtime 제거 및 Iceberg V3 관련 기능 추가 
-
-
+`Iceberg 1.7.0 부터 Java 8 지원이 제거되었으며, Iceberg 는 Java 11로 빌드 된다.`   
 
 
 ## Reliable shuffle storage
@@ -158,11 +174,11 @@ maxPartitionBytes는 스캔 파티션 하나에 담을 데이터 크기의 기�
 
 > 비교를 쉽게 하기 위해 파일 열기 비용이나 최소 파티션 수 같은 다른 요소는 제외한다.   
 
-| 설정                                               | 큰 테이블 A   | 작은 테이블 B |
-| ------------------------------------------------ | --------- | -------- |
-| `maxPartitionBytes=128MiB`                       | 약 80개     | 약 8개     |
-| `maxPartitionBytes=1GiB`                         | 약 10개     | 약 1개     |
-| `maxPartitionBytes=128MiB`, `maxPartitionNum=20` | 약 20개로 조정 | 약 8개 유지  |
+| 설정                                           | 큰 테이블 A   | 작은 테이블 B |
+| -------------------------------------------- | --------- | -------- |
+| maxPartitionBytes=128MiB                     | 약 80개     | 약 8개     |
+| maxPartitionBytes=1GiB                       | 약 10개     | 약 1개     |
+| maxPartitionBytes=128MiB, maxPartitionNum=20 | 약 20개로 조정 | 약 8개 유지  |
 
 
 `maxPartitionBytes를 128MiB에서 1GiB로 올리면 두 스캔 모두 새로운 크기 기준으로 파티션을 계산한다.`  
