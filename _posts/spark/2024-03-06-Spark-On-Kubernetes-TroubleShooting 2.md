@@ -159,6 +159,7 @@ spark.executor.cores=4 이고, spark.kubernetes.executor.request.cores=2 라면,
 `즉, SHS 계산은 공통 Spark 설정(/environment)을 사용하므로, 실제 Pod 요청량과 달라질 수 있다.`   
 
 `종료된 Executor의 보존 한도도 합계에 영향을 줄 수 있다.`   
+`실제로 테스트 했을 때 해당 케이스에서 가장 많은 차이가 발생했다.`   
 spark.ui.retainedDeadExecutors 기본값은 100이다.   
 Executor를 20개씩 추가하고 종료하는 일이 10번 반복되면, 동시에 실행된 Executor가 20개여도 종료 이력은 200개가 된다.  
 보존 한도를 넘어 정리된 Executor는 /allexecutors에서 빠지므로, API 응답만 합산하면 값이 작아진다.

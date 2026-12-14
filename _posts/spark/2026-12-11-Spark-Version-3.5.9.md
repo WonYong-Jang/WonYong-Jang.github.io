@@ -27,9 +27,9 @@ Iceberg는 Spark 마이너 버전별 런타임을 제공하므로, Spark 버전�
 
 Iceberg v2는 행 단위 삭제를 지원하며, 삭제된 행 정보를 별도의 delete file에 기록할 수 있다. 이 방식을 사용하면 일부 업데이트, 삭제 작업에서 기존 데이터 파일을 다시 쓰지 않고 변경을 기록할 수 있다. 
 
-`v1 테이블도 DELETE 같은 행 단위 변경을 수행할 수 있지만, copy-on-write 방식에서는 변경된 데이터 파일을 다시 써야 한다.`   
+`v1 테이블도 DELETE 같은 행 단위 변경을 수행할 수 있지만, copy-on-write 방식에서 변경된 데이터 파일을 다시 써야 한다.`   
 
-> v1 에서는 merge-on-red를 지원하지 않는다.
+> v1 에서는 merge-on-read를 지원하지 않는다.
 
 `v2는 delete file로 삭제 행을 기록하는 방식을 추가해, 지원되는 작업에서 데이터 파일을 다시 쓰지 않는 merge-on-read를 사용할 수 있다.`
 
@@ -77,14 +77,24 @@ GROUP BY 작업을 예시로 보자.
 `Spark 3.5 부터 AQE가 캐시를 별도 실행 단계로 다루고, 캐시가 준비된 뒤 얻은 실제 통계를 후속 실행 계획에 반영할 수 있게 한 변경이다.`   
 `이 단계의 이름이 TableCacheQueryStage이다.`   ([SPARK-42101](https://issues.apache.org/jira/browse/SPARK-42101))
 
-예를 들어 필터링한 사용자 목록에 cache()를 호출한 뒤, 큰 이벤트 테이블과 조인한다고 가정해보자.   
-cache()를 호출한 직후에는 아직 캐시가 비어 있을 수 있다.   
+필터링한 사용자 목록을 큰 이벤트 테이블과 조인한다고 가정하자.  
+사용자 목록에 cache()를 호출하면 Spark는 그 결과를 캐시에 저장하도록 표시한다.   
+실제 데이터를 읽고 캐시를 채우는 작업은 쿼리가 실행될 때 시작된다.   
 
-`Spark 3.4 에서는 캐시를 처음 읽을 때 그 캐시를 AQE의 독립 단계로 다루지 않았다. 처음 읽는 시점에 캐시의 파티션 배치와 정렬 정보를 활용하기 어려웠고, AQE가 후속 계획을 최적화할 기회도 줄었다.`   
+쿼리를 계획할 때 Spark가 사용자 목록을 200 MB로 추정했고, 브로드캐스트 기준이 10MB라면, 처음에는 두 입력을 조인 키 기준으로 셔플(sort merge join)하는 계획을 세울 수 있다.   
+그런데 필터를 실제로 적용한 결과가 5 MB라면, 브로드캐스트 join 을 사용할 수 있게 된다.   
 
-`Spark 3.5에서는 AQE가 실행 계획의 InMemoryTableScan을 TableCacheQueryStage로 감싼다.`   캐시가  비어 있으면 먼저 별도 Spark Job으로 채우고, 이미 채워져 있으면 바로 사용한다. 이후 실제 행 수와 데이터 크기를 바탕으로 조인 계획을 다시 판단할 수 있다.   
+`Spark 3.4 와 3.5 차이는 이 5 MB라는 정보를 언제 조인 계획에 쓸 수 있느냐 이다.` 
 
-가령 사용자 목록을 처음에는 200MB로 추정했는데 캐시를 채워 보니 5MB라면, 브로드캐스트 기준과 조인 조건에 따라 AQE가 Broadcast Join으로 바꿔 큰 이벤트 테이블의 셔플을 피할 수 있다.  
+`Spark 3.4에서는 처음 읽는 캐시를 AQE의 독립 단계로 다루지 않았다.`      
+`이 예에서 AQE가 셔플 통계를 보고 BroadcastHashJoin으로 전환했다면, 그 통계를 만든 셔플의 쓰기 비용은 이미 발생한 상태다.`         
+
+> Spark 3.4에서 처음부터 BroadcashHashJoin으로 계획했다면 해당 조인을 위한 셔플을 생략할 수 있다. 초기 계획이 SortMergeJoin이고 AQE가 실행 중 BroadcastHashJoin으로 전환하는 경우에는, 셔플 단계에서 수집한 실제 데이터 크기를 바탕으로 전환 여부를 판단한다. 따라서 전환 시점에는 그 통계를 수집하는데 셔플 비용이 발생한다.   
+
+`Spark 3.5에서는 AQE가 캐시 읽기(InMemoryTableScan)를 TableCacheQueryStage로 다룬다.`   
+캐시가 아직 완전히 채워지지 않았다면 별도 Spark Job으로 채우고, 이미 채워졌다면 바로 사용한다.   
+AQE는 이 단계에서 얻은 실제 행 수와 데이터 크기를 바탕으로 같은 쿼리의 후속 계획을 다시 검토할  수 있다.   
+
 `실제 성능상 이득은 이렇게 캐시에서 얻은 정보로 후속 실행 계획이 더 효율적으로 바뀔 때 생긴다.`
 
 
@@ -104,7 +114,7 @@ WITH ranked AS (
 )
 SELECT *
 FROM ranked
-WHERE rn <= 
+WHERE rn <= 3
 ```
 
 위 쿼리가 대표적인 예시이다. ([SPARK-37099](https://issues.apache.org/jira/browse/SPARK-37099))     
@@ -231,8 +241,10 @@ Hive UDF 표현식의 eval(row) 호출
         결과 반환
 ```
 
-Spark 3.5에서는 Spark 가 입력 표현식을 계산하는 코드를 생성해 실행할 수 있다.   
-예를 들어 입력이 lower(name)이라면 그 표현식의 처리를 생성된 코드에 포함하고, 결과를 Hive 함수에 전달한다.
+Spark 3.5에서는 Hive UDF에 넘길 인수를 계산하는 코드를 미리 생성한다.    
+예를 들어 HiveSimpleUDF는 매 행 마다 인수 표현식 목록을 순회해 eval(row)를 호출하고 결과를 모으던 대신, 생성된 코드에서 인수를 계산해 평가기에 바로 전달한다.
+
+> Hive 함수 호출과 타입 변환은 계속 수행하며, 인수를 준비하는데 드는 Spark 쪽 CPU 비용을 줄일 수 있다.   
 
 ```
 입력 행
@@ -263,12 +275,14 @@ Shuffled hash Join은 양쪽 데이터를 조인 키 기준으로 셔플한 뒤,
 ```sql
 SELECT *
   FROM users u
-  LEFT JOIN events e
+  LEFT OUTER JOIN events e
     ON u.user_id = e.user_id
 ```
 
 LEFT OUTER JOIN은 조인되는 이벤트가 없는 사용자도 결과에 포함해야 한다.   
 `Spark 3.4 에서는 Shuffled Hash Join이 왼쪽 입력을 build side로 사용하는 이 조인 형태를 지원하지 않았다.`    
+
+> 기존에는 오른쪽 테이블만 build side로 사용할 수 있었다.   
 
 `Spark 3.5에서는 이 조인도 왼쪽 입력을 build side로 사용할 수 있게 됐다. 두 입력을 여전히 조인 키 기준으로 셔플하지만, 파티션별 해시 테이블은 작은 users 쪽 데이터로 만들 수 있다.`   
 
